@@ -1,0 +1,190 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Create project
+        run: |
+          cat > settings.gradle <<'END'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          END
+          cat > build.gradle <<'END'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+              id 'org.jetbrains.kotlin.android' version '1.9.24' apply false
+          }
+          END
+          mkdir -p app
+          cat > app/build.gradle <<'END'
+          plugins {
+              id 'com.android.application'
+              id 'org.jetbrains.kotlin.android'
+          }
+          android {
+              namespace 'com.example.voicetorch'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.example.voicetorch'
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = '17' }
+          }
+          END
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'END'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <queries>
+                  <intent><action android:name="android.speech.RecognitionService" /></intent>
+              </queries>
+              <application android:label="Voice Torch" android:theme="@android:style/Theme.DeviceDefault">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          END
+          mkdir -p app/src/main/java/com/example/voicetorch
+          cat > app/src/main/java/com/example/voicetorch/MainActivity.kt <<'END'
+          package com.example.voicetorch
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.hardware.camera2.CameraCharacteristics
+          import android.hardware.camera2.CameraManager
+          import android.os.Bundle
+          import android.speech.RecognizerIntent
+          import android.speech.SpeechRecognizer
+          import android.speech.RecognitionListener
+          import android.view.Gravity
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.TextView
+
+          class MainActivity : Activity() {
+
+              private lateinit var status: TextView
+              private var recognizer: SpeechRecognizer? = null
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+
+                  status = TextView(this).apply {
+                      text = "බටන් එක ඔබලා කියන්න"
+                      textSize = 20f
+                      gravity = Gravity.CENTER
+                  }
+                  val button = Button(this).apply {
+                      text = "🎤 කතා කරන්න"
+                      setOnClickListener { listen() }
+                  }
+                  setContentView(LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      gravity = Gravity.CENTER
+                      setPadding(48, 48, 48, 48)
+                      addView(status)
+                      addView(button)
+                  })
+              }
+
+              private fun listen() {
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                      requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
+                      return
+                  }
+                  if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+                      status.text = "මේ ෆෝන් එකේ speech recognition නෑ"
+                      return
+                  }
+
+                  recognizer?.destroy()
+                  recognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
+                      setRecognitionListener(object : RecognitionListener {
+                          override fun onResults(results: Bundle) {
+                              val heard = results
+                                  .getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                                  ?.firstOrNull()?.lowercase() ?: return
+                              handle(heard)
+                          }
+                          override fun onReadyForSpeech(params: Bundle?) { status.text = "අහගෙන ඉන්නවා..." }
+                          override fun onError(error: Int) { status.text = "ඇහුණේ නෑ, ආයෙ කියන්න ($error)" }
+                          override fun onBeginningOfSpeech() {}
+                          override fun onRmsChanged(rmsdB: Float) {}
+                          override fun onBufferReceived(buffer: ByteArray?) {}
+                          override fun onEndOfSpeech() {}
+                          override fun onPartialResults(partialResults: Bundle?) {}
+                          override fun onEvent(eventType: Int, params: Bundle?) {}
+                      })
+                  }
+
+                  val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                      putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                      putExtra(RecognizerIntent.EXTRA_LANGUAGE, "si-LK")   // English නම් "en-US"
+                  }
+                  recognizer?.startListening(intent)
+              }
+
+              private fun handle(heard: String) {
+                  val offWords = listOf("off", "ඔෆ්", "ඕෆ්", "නිවන්න", "නිවපන්")
+                  val onWords = listOf("on", "ඔන්", "ඕන්", "දාන්න", "පත්තු")
+
+                  when {
+                      offWords.any { it in heard } -> torch(false)
+                      onWords.any { it in heard } -> torch(true)
+                      else -> status.text = "තේරුණේ නෑ: $heard"
+                  }
+              }
+
+              private fun torch(on: Boolean) {
+                  val camera = getSystemService(CAMERA_SERVICE) as CameraManager
+                  try {
+                      val id = camera.cameraIdList.firstOrNull {
+                          camera.getCameraCharacteristics(it)
+                              .get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                      }
+                      if (id == null) {
+                          status.text = "මේ ෆෝන් එකේ flash නෑ"
+                          return
+                      }
+                      camera.setTorchMode(id, on)
+                      status.text = if (on) "ලයිට් ඔන් 💡" else "ලයිට් ඔෆ්"
+                  } catch (e: Exception) {
+                      status.text = "ලයිට් එක පාවිච්චි කරන්න බැරි වුණා"
+                  }
+              }
+
+              override fun onDestroy() {
+                  recognizer?.destroy()
+                  super.onDestroy()
+              }
+          }
+          END
+
+      - name: Build
+        run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VoiceTorch-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
